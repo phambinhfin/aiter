@@ -6,6 +6,10 @@
 out[t] = softmax(scale * q[t] . kv[idx[t]]^T) @ kv[idx[t]] over each token's top-k KV
 rows (absorbed MLA: V is the latent K). Host wrapper: ``aiter/ops/flydsl/sparse_mla_pp.py``.
 
+``kv_fp8``: the KV pool is E4M3FNUZ with one per-tensor scale. A tile gathers half the
+bytes; V^T comes from FP8 identity MFMAs on the raw bytes and QK's K operand is converted
+to bf16 in registers, so all MFMA math stays bf16 and exact in K and V.
+
 * A workgroup is 8 waves serving 4 tokens. Wave w takes token w // 2 and D-half w % 2,
   for QK and PV alike. Waves 0-3 form group g0, waves 4-7 group g1.
 * Per 16-row KV tile a wave gathers its D-half of all 16 rows: 8 dwordx4 loads with the
@@ -62,6 +66,7 @@ GM = 2  # gather pairs of the next tile issued in M (the other 6 go out in V)
 Q_READ_AT = 2  # parked-Q reads go one per MFMA from M's MFMA 2 on
 IDX_AHEAD = 3  # index loads run this many tiles ahead of their M phase
 T_BATCH = 2  # QK pairs transposed per batch, packed before the next batch issues
+DQ_AHEAD = 2  # fp8: a K word's bf16 conversion issues this many MFMAs before its QK
 
 
 def _elem(acc4, i):
@@ -140,18 +145,18 @@ def _phase_barrier():
     fx.rocdl.sched_barrier(0)
 
 
-def _bp_mfma_schedule(pv_blocks, qk_pairs, halves):
-    """M phase issue order: one ds_bpermute ("bp", k: pair k // 4, dword k % 4) before each
+def _bp_mfma_schedule(pv_blocks, qk_pairs, halves, bp_per_pair=4):
+    """M phase issue order: one ds_bpermute ("bp", k: load k // 4, dword k % 4) before each
     PV ("pv", g, h) or QK ("qk", pair, h) MFMA, plus whatever a QK still needs of its own
     pair. Plain Python: the AST rewriter would turn its while loops into scf.while."""
-    acts, bi, nbp = [], 0, 4 * qk_pairs
+    acts, bi, nbp = [], 0, bp_per_pair * qk_pairs
     mm = [("pv",) + b for b in pv_blocks]
     mm += [("qk", pr, h) for pr in range(qk_pairs) for h in range(halves)]
     for it in mm:
         if bi < nbp:
             acts.append(("bp", bi))
             bi += 1
-        need = 0 if it[0] == "pv" else 4 * it[1] + 4
+        need = 0 if it[0] == "pv" else bp_per_pair * (it[1] + 1)
         while bi < need:
             acts.append(("bp", bi))
             bi += 1
@@ -179,20 +184,41 @@ def _with_q_reads(acts, q_reg, q_lds, first):
     return out + [("q", k) for k in range(j, q_lds)]
 
 
+def _with_dequant(acts, ahead, bp_per_pair):
+    """fp8: insert ("dq", pair, h), the bf16 conversion of the K word QK (pair, h) reads,
+    ``ahead`` MFMAs before that QK and after the word's ds_bpermute."""
+    mm_pos = [i for i, a in enumerate(acts) if a[0] in ("pv", "qk")]
+    bp_pos = {a[1]: i for i, a in enumerate(acts) if a[0] == "bp"}
+    ins = {}
+    for m, i in enumerate(mm_pos):
+        if acts[i][0] == "qk":
+            pr, h = acts[i][1], acts[i][2]
+            at = max(mm_pos[max(m - ahead, 0)], bp_pos[bp_per_pair * pr + h] + 1)
+            ins.setdefault(at, []).append(("dq", pr, h))
+    out = []
+    for i, a in enumerate(acts):
+        out += ins.get(i, [])
+        out.append(a)
+    return out
+
+
 @lru_cache(maxsize=8)
-def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
+def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0, kv_fp8=False):
     """Launcher of the ping-pong kernel. ``n_cu``: CUs of the device (one 8-wave WG per
     CU), which sizes the tail split. ``device``: the GPU index the launcher is for, only
     to key this cache: FlyDSL keeps a launcher's loaded kernel, and one loaded on a GPU
-    does not launch on another (hipErrorInvalidDevice). Launch: q, kv, idx, out, n_tok,
-    topk, scale, sink, ceil(n_tok / TOKENS_PER_WG), stream; the launcher adds the tail
-    split's WGs."""
+    does not launch on another (hipErrorInvalidDevice). ``kv_fp8``: E4M3FNUZ KV rows.
+    Launch: q, kv, idx, out, n_tok, topk, scale, sink, kv_scale (fp8 only, else unused),
+    ceil(n_tok / TOKENS_PER_WG), stream; the launcher adds the tail split's WGs."""
     HAS_SINK = bool(has_sink)
     N_CU_B = int(n_cu)
+    KV_FP8 = bool(kv_fp8)
+    KV_BYTES = 1 if KV_FP8 else 2
     module_name = (
         "sparse_mla_pp"
         + ("_sink" if HAS_SINK else "")
         + ("" if N_CU_B == N_CU else f"_cu{N_CU_B}")
+        + ("_fp8kv" if KV_FP8 else "")
     )
     BIG = 1 << 24
     REGION = WAVE * VEC  # elements of one wave's private LDS region (the partial S)
@@ -218,16 +244,10 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
         )
         return n_full, n_tail, n_kt, can_split
 
-    @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
-    def sparse_mla_pp_kernel(
-        q_ptr: fx.Pointer,
-        kv_ptr: fx.Pointer,
-        idx_ptr: fx.Pointer,
-        out_ptr: fx.Pointer,
-        n_tok: fx.Int32,
-        n_unique: fx.Int32,
-        scale: fx.Float32,
-        sink_ptr: fx.Pointer,
+    # the kernels below wrap this body: kv_scale is a kernarg of the fp8 one only
+    @flyc.jit
+    def _kernel_body(
+        q_ptr, kv_ptr, idx_ptr, out_ptr, n_tok, n_unique, scale, sink_ptr, kv_scale
     ):
         # ---- static tilings (one D-half per wave)
         n_d_tiles = _ext(fx.zipped_divide(fx.make_layout(HALF, 1), (16,)), 1)
@@ -237,6 +257,10 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
         PV_GROUPS = _ext(pv_tiles, 1)
         HALVES = _ext(qk_tiles, 0)
         H4 = _ext(pv_tiles, 0)
+        # 16-B loads per row and D-half: one per QK pair (bf16), one per two (fp8)
+        N_LD = QK_PAIRS * KV_BYTES // 2
+        LD_PAIRS = QK_PAIRS // N_LD
+        GM_LD = GM // LD_PAIRS
         halves = fx.zipped_divide(fx.make_layout(VEC, 1), (H4,))
         acc_l = _colmajor(H4, PV_GROUPS)
         N_ACC = _py(fx.size(acc_l))
@@ -313,41 +337,49 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
         )
 
         # ---- global views (elements)
-        q_g = fx.make_view(
-            fx.rocdl.make_buffer_ptr(q_ptr),
-            _rowmajor(BIG, NUM_HEADS, 2, QK_PAIRS, 4, VEC),
+        # fp8: a 16-B load holds pairs 2l, 2l+1; pair p, k-group g is the 8 d at
+        # 64 (p // 2) + 16 g + 8 (p % 2): [t, head, half, p // 2, k-group, p % 2, 8]
+        qo_l = (
+            _rowmajor(BIG, NUM_HEADS, 2, N_LD, 4, LD_PAIRS, VEC)
+            if KV_FP8
+            else _rowmajor(BIG, NUM_HEADS, 2, QK_PAIRS, 4, VEC)
         )
+        q_g = fx.make_view(fx.rocdl.make_buffer_ptr(q_ptr), qo_l)
         # PV block (pair p, half hf) row i is d = 32 p + 8 (i // 4) + 4 hf + i % 4, so a lane's
         # two blocks of pair p hold 8 adjacent d: out[t, head, half, p, k-group, 8]
-        out_t = fx.make_view(
-            fx.rocdl.make_buffer_ptr(out_ptr),
-            _rowmajor(BIG, NUM_HEADS, 2, QK_PAIRS, 4, VEC),
-        )
+        out_t = fx.make_view(fx.rocdl.make_buffer_ptr(out_ptr), qo_l)
+
+        def _qo(view, t, head, pr, g):
+            # the 8 d of pair pr, k-group g
+            pc = (pr // LD_PAIRS, g, pr % LD_PAIRS) if KV_FP8 else (pr, g)
+            return view[(t, head, half) + pc + (None,)]
+
         idx_tiles = fx.zipped_divide(_rowmajor(BIG, fx.Int32(n_unique)), (1, BLOCK_K))
         idx_lane = fx.make_view(
             fx.rocdl.make_buffer_ptr(idx_ptr), _rowmajor(BLOCK_K, 1)
         )[ld_row, None]
         idx_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
-        # lane (r, g), pair p: 16-B chunk (half, p, g) of row idx[r]
-        g_chunks = _rowmajor(2, QK_PAIRS, 4)
+        # lane (r, g), load l: 16-B chunk (half, l, g) of row idx[r]
+        g_chunks = _rowmajor(2, N_LD, 4)
         lane_bytes = fx.get_scalar(
             fx.crd2idx((half, 0, ld_chunk), g_chunks)
         ) * fx.Int32(VEC * 2)
         frag_ty = fx.Vector.make_type(4, fx.Int32)
         kv_gptr = kv_ptr.llvm_ptr
         # global loads, not buffer loads: a pool over 4 GiB needs 64-bit row addresses
-        kv_lane = fx.Int64(_llvm.ptrtoint(fx.Int64.ir_type, kv_gptr)) + fx.Int64(lane_bytes)
+        kv_lane = fx.Int64(_llvm.ptrtoint(fx.Int64.ir_type, kv_gptr)) + fx.Int64(
+            lane_bytes
+        )
 
         def _row_loader(idx_v):
-            """pr -> the lane's 16 B of pair pr of row idx_v."""
-            base = kv_lane + fx.Int64(idx_v) * fx.Int64(HEAD_DIM * 2)
+            """l -> the lane's 16 B of load l of row idx_v (fp8: raw words)."""
+            base = kv_lane + fx.Int64(idx_v) * fx.Int64(HEAD_DIM * KV_BYTES)
 
             def load(pr):
                 off = _py(fx.crd2idx((0, pr, 0), g_chunks)) * VEC * 2
                 addr = _llvm.inttoptr(kv_gptr.type, (base + fx.Int64(off)).ir_value())
-                return fx.Vector(_llvm.load(frag_ty, addr, alignment=16)).bitcast(
-                    fx.BFloat16
-                )
+                v = fx.Vector(_llvm.load(frag_ty, addr, alignment=16))
+                return v if KV_FP8 else v.bitcast(fx.BFloat16)
 
             return load
 
@@ -371,7 +403,10 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
         part_peer = peer_ptr.view(part_l)
         part_own = own_ptr.view(part_l)
 
-        qk_scale = fx.Float32(scale) * fx.Float32(LOG2E)
+        scale_s = fx.Float32(scale)
+        if const_expr(KV_FP8):
+            scale_s = scale_s * fx.Float32(kv_scale)  # scores are of the raw fp8 codes
+        qk_scale = scale_s * fx.Float32(LOG2E)
         neg_inf = fx.Float32(NEG_INF)
         zero_f = fx.Float32(0.0)
         one_f = fx.Float32(1.0)
@@ -396,6 +431,38 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
             ],
             fx.Float32,
         ).to(fx.BFloat16)
+        if const_expr(KV_FP8):
+            mma8 = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.Float8E4M3FNUZ))
+            a8_frag = fx.make_rmem_tensor(8, fx.Float8E4M3FNUZ)
+            b8_frag = fx.make_rmem_tensor(8, fx.Float8E4M3FNUZ)
+
+            def _mfma8(a, b, acc):
+                # 16x16x32 E4M3FNUZ; a, b: two words of 4 fp8 per lane
+                for frag, w in ((a8_frag, a), (b8_frag, b)):
+                    v = fx.Vector.from_elements(w, fx.Int32)
+                    frag.store(v.bitcast(fx.Float8E4M3FNUZ))
+                c_frag.store(fx.Vector(acc))
+                fx.mma_atom_call(mma8, c_frag, a8_frag, b8_frag, c_frag)
+                return fx.Vector(c_frag.load())
+
+            # identity B operands of the V^T MFMAs: block hf row r takes K-depth
+            # 8 (r // 4) + 4 hf + r % 4; lane (r, g) holds depth 8 g + e. 0x40 is 1.0.
+            one8 = (lane_g == lane_row // fx.Int32(4)).select(
+                fx.Int32(0x40) << ((lane_row % fx.Int32(4)) * fx.Int32(8)), fx.Int32(0)
+            )
+            eye8 = [[one8, fx.Int32(0)], [fx.Int32(0), one8]]
+            f32x2 = fx.Vector.make_type(2, fx.Float32)
+            perm_hi = fx.Int32(0x07060302)
+
+            def _fp8_bf16(word):
+                # 4 fp8 -> 4 bf16, exact: an fp8 value is the high half of its f32
+                halves_f = []
+                for hi in range_constexpr(2):
+                    f = fx.Vector(fx.rocdl.cvt_pk_f32_fp8(f32x2, word, bool(hi)))
+                    f = f.bitcast(fx.Int32)
+                    halves_f.append(fx.Int32(fx.rocdl.perm_b32(f[1], f[0], perm_hi)))
+                return fx.Vector.from_elements(halves_f, fx.Int32).bitcast(fx.BFloat16)
+
         blk_l = _colmajor(
             HALVES, QK_PAIRS
         )  # PV block (half of the 8 bf16, pair) -> acc index
@@ -405,7 +472,7 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
         Q_REG = QK_PAIRS - Q_LDS
         q_frags = []
         for pr in range_constexpr(QK_PAIRS):
-            raw = q_g[q_row, lane_row, half, pr, lane_g, None].load()
+            raw = _qo(q_g, q_row, lane_row, pr, lane_g).load()
             if const_expr(pr < Q_REG):
                 q_frags.append(_halves(raw, halves))
             else:
@@ -423,7 +490,7 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
 
         def _gather(idx_v):
             load = _row_loader(idx_v)
-            return [load(pr) for pr in range_constexpr(QK_PAIRS)]
+            return [load(pr) for pr in range_constexpr(N_LD)]
 
         def _pack_vt(c):
             # fp32 transpose -> PV A operand: the high bf16 of each fp32. The `| rt_zero`
@@ -453,11 +520,19 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
             ops = [None] * N_ACC
             for b0 in range_constexpr(0, QK_PAIRS, T_BATCH):
                 for pr in range_constexpr(b0, b0 + T_BATCH):
-                    k = _halves(frags[pr], halves)
-                    for hf in range_constexpr(HALVES):
-                        ops[_py(fx.crd2idx((hf, pr), blk_l))] = _mfma(
-                            k[hf], eye, _zero4()
-                        )
+                    if const_expr(KV_FP8):
+                        w = frags[pr // LD_PAIRS]
+                        k8 = [w[2 * (pr % LD_PAIRS) + i] for i in range_constexpr(2)]
+                        for hf in range_constexpr(HALVES):
+                            ops[_py(fx.crd2idx((hf, pr), blk_l))] = _mfma8(
+                                k8, eye8[hf], _zero4()
+                            )
+                    else:
+                        k = _halves(frags[pr], halves)
+                        for hf in range_constexpr(HALVES):
+                            ops[_py(fx.crd2idx((hf, pr), blk_l))] = _mfma(
+                                k[hf], eye, _zero4()
+                            )
                 fx.rocdl.sched_barrier(0)
             return ops
 
@@ -465,17 +540,23 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
             q_all = q_frags + [None] * Q_LDS
             fx.rocdl.sched_barrier(0)
             fx.rocdl.s_setprio(1)
-            dw = [fx.Vector(v).bitcast(fx.Int32) for v in frags]
-            moved = [[None] * 4 for _ in range_constexpr(QK_PAIRS)]
+            dw = frags if KV_FP8 else [fx.Vector(v).bitcast(fx.Int32) for v in frags]
+            moved = [[None] * 4 for _ in range_constexpr(N_LD)]
             acc = list(acc)
             s_accs = [_zero4() for _ in range_constexpr(HALVES)]
-            kops = [None] * QK_PAIRS
+            kops = [[None] * HALVES for _ in range_constexpr(QK_PAIRS)]
             m_new = {}
             load_next = None
+            bp_per_pair = 4 // LD_PAIRS
             sched = _bp_mfma_schedule(
-                [(g, h) for g in range(PV_GROUPS) for h in range(H4)], QK_PAIRS, HALVES
+                [(g, h) for g in range(PV_GROUPS) for h in range(H4)],
+                QK_PAIRS,
+                HALVES,
+                bp_per_pair,
             )
             sched = _with_q_reads(sched, Q_REG, Q_LDS, Q_READ_AT)
+            if const_expr(KV_FP8):
+                sched = _with_dequant(sched, DQ_AHEAD, bp_per_pair)
             for n in range_constexpr(len(sched)):
                 act = sched[n]
                 if const_expr(act[0] == "q"):
@@ -484,19 +565,23 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
                         q_park[warp, j, lane, None].load(), halves
                     )
                 elif const_expr(act[0] == "bp"):
-                    pr, i = act[1] // 4, act[1] % 4
-                    # read at issue, so the pair's register is free once its 4th goes out
-                    moved[pr][i] = fx.shuffle_idx(fx.Int32(dw[pr][i]), perm_lane, WAVE)
-                    if const_expr(prefetch and i == 3 and pr < GM):
+                    ld, i = act[1] // 4, act[1] % 4
+                    # read at issue: the load's register is free once its 4th goes out
+                    moved[ld][i] = fx.shuffle_idx(fx.Int32(dw[ld][i]), perm_lane, WAVE)
+                    if const_expr(prefetch and i == 3 and ld < GM_LD):
                         if const_expr(load_next is None):
                             load_next = _row_loader(idx_next)
-                        m_new[pr] = load_next(pr)
+                        m_new[ld] = load_next(ld)
+                elif const_expr(act[0] == "dq"):
+                    pr, h = act[1], act[2]
+                    w = moved[pr // LD_PAIRS][bp_per_pair * (pr % LD_PAIRS) + h]
+                    kops[pr][h] = _fp8_bf16(w)
                 elif const_expr(act[0] == "pv"):
                     t = _py(fx.crd2idx((act[2], act[1]), acc_l))
                     acc[t] = _mfma(vt[t], p_b, acc[t])
                 else:
                     pr, h = act[1], act[2]
-                    if const_expr(kops[pr] is None):
+                    if const_expr(kops[pr][h] is None):
                         kops[pr] = _halves(
                             fx.Vector.from_elements(moved[pr], fx.Int32).bitcast(
                                 fx.BFloat16
@@ -511,10 +596,16 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
                     [_elem(s_acc, i) + _elem(a, i) for i in range_constexpr(4)],
                     fx.Float32,
                 )
-            frags = [
-                fx.Vector.from_elements(moved[pr], fx.Int32).bitcast(fx.BFloat16)
-                for pr in range_constexpr(QK_PAIRS)
-            ]
+            if const_expr(KV_FP8):
+                frags = [
+                    fx.Vector.from_elements(moved[ld], fx.Int32)
+                    for ld in range_constexpr(N_LD)
+                ]
+            else:
+                frags = [
+                    fx.Vector.from_elements(moved[pr], fx.Int32).bitcast(fx.BFloat16)
+                    for pr in range_constexpr(QK_PAIRS)
+                ]
             vt = _transpose(frags)
             fx.rocdl.s_setprio(0)
             part_peer[lane, None].store(fx.Vector(s_acc).bitcast(fx.BFloat16))
@@ -561,20 +652,20 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
 
         def _v_phase(t, s_acc, m_i, l_i, acc, vt, frags, idx_s, prefetch, m_new):
             peer = fx.Vector(part_own[lane, None].load()).bitcast(fx.Float32)
-            # the next tile's pairs GM..7 in 4 chunks at the softmax points 0-3, then the
+            # the next tile's loads GM_LD.. in 4 chunks at softmax points 0-3, then the
             # index load of tile t + IDX_AHEAD, last so M's vmcnt counts keep their meaning.
             # prefetch is static: a runtime skip would merge a gather-free path into the
             # loop's waitcnt state and drain the next tile's gather a phase early.
             hooks = {}
             got = dict(m_new)
             if const_expr(prefetch):
-                n_rem = QK_PAIRS - GM
+                n_rem = N_LD - GM_LD
                 loaders = {}
 
                 def _chunk_loads(c):
                     def go():
-                        lo = GM + c * n_rem // 4
-                        hi = GM + (c + 1) * n_rem // 4
+                        lo = GM_LD + c * n_rem // 4
+                        hi = GM_LD + (c + 1) * n_rem // 4
                         if const_expr(lo < hi and "row" not in loaders):
                             loaders["row"] = _row_loader(idx_s)
                         for pr in range_constexpr(lo, hi):
@@ -595,7 +686,7 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
             m_i, l_i, acc, p_b = _softmax(s_acc, m_i, l_i, acc, hooks)
             new_frags = frags
             if const_expr(prefetch):
-                new_frags = [got[pr] for pr in range_constexpr(QK_PAIRS)]
+                new_frags = [got[ld] for ld in range_constexpr(N_LD)]
                 idx_s = got["idx"]
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             _phase_barrier()
@@ -626,7 +717,7 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
             rest = state[NS:]
             acc = [fx.Vector(a) for a in rest[:N_ACC]]
             vt = [fx.Vector(a) for a in rest[N_ACC : 2 * N_ACC]]
-            bufs = [fx.Vector(a) for a in rest[2 * N_ACC : 2 * N_ACC + QK_PAIRS]]
+            bufs = [fx.Vector(a) for a in rest[2 * N_ACC : 2 * N_ACC + N_LD]]
             return [
                 fx.Float32(m_i), fx.Float32(l_i), fx.Vector(p_b), [fx.Int32(idx0), fx.Int32(idx1)],
                 acc, vt, bufs,
@@ -725,7 +816,7 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
             )[head]
             # no `contract`: the backend would fuse m_i * scale - m_final into one FMA
             with fx.fastmath(fx.FastMathFlags.none):
-                m_scaled = m_i * fx.Float32(scale)
+                m_scaled = m_i * scale_s
                 m_final = (sink > m_scaled).select(sink, m_scaled)
                 alpha_q = _exp2((m_scaled - m_final) * fx.Float32(LOG2E))
                 sink_term = _exp2((sink - m_final) * fx.Float32(LOG2E))
@@ -733,6 +824,8 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
         tiny = fx.Float32(1.0e-30)
         denom = (denom > tiny).select(denom, tiny)
         inv = alpha_q / denom
+        if const_expr(KV_FP8):
+            inv = inv * fx.Float32(kv_scale)  # PV summed the raw fp8 codes
         if live:
             for pr in range_constexpr(QK_PAIRS):
                 vals = [
@@ -740,9 +833,45 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
                     for hf in range_constexpr(HALVES)
                     for i in range_constexpr(4)
                 ]
-                out_t[t_idx, head, half, pr, lane_g, None].store(
+                _qo(out_t, t_idx, head, pr, lane_g).store(
                     fx.Vector.from_elements(vals, fx.BFloat16)
                 )
+
+    if KV_FP8:
+
+        @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
+        def sparse_mla_pp_kernel(
+            q_ptr: fx.Pointer,
+            kv_ptr: fx.Pointer,
+            idx_ptr: fx.Pointer,
+            out_ptr: fx.Pointer,
+            n_tok: fx.Int32,
+            n_unique: fx.Int32,
+            scale: fx.Float32,
+            sink_ptr: fx.Pointer,
+            kv_scale: fx.Float32,
+        ):
+            _kernel_body(
+                q_ptr, kv_ptr, idx_ptr, out_ptr, n_tok, n_unique, scale, sink_ptr,
+                kv_scale,
+            )  # fmt: skip
+
+    else:
+
+        @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
+        def sparse_mla_pp_kernel(
+            q_ptr: fx.Pointer,
+            kv_ptr: fx.Pointer,
+            idx_ptr: fx.Pointer,
+            out_ptr: fx.Pointer,
+            n_tok: fx.Int32,
+            n_unique: fx.Int32,
+            scale: fx.Float32,
+            sink_ptr: fx.Pointer,
+        ):
+            _kernel_body(
+                q_ptr, kv_ptr, idx_ptr, out_ptr, n_tok, n_unique, scale, sink_ptr, None
+            )
 
     @flyc.jit
     def launch_sparse_mla_pp(
@@ -754,14 +883,16 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
         n_unique: fx.Int32,
         scale: fx.Float32,
         sink_ptr: fx.Pointer,
+        kv_scale: fx.Float32,
         n_tiles: fx.Int32,
         stream: fx.Stream,
     ):
         _, n_tail, _, can_split = _split_plan(fx.Int32(n_tiles), n_unique)
         grid = fx.Int32(n_tiles) + can_split.select(n_tail, fx.Int32(0))
-        sparse_mla_pp_kernel(
-            q_ptr, kv_ptr, idx_ptr, out_ptr, n_tok, n_unique, scale, sink_ptr
-        ).launch(
+        kargs = [q_ptr, kv_ptr, idx_ptr, out_ptr, n_tok, n_unique, scale, sink_ptr]
+        if const_expr(KV_FP8):
+            kargs.append(kv_scale)
+        sparse_mla_pp_kernel(*kargs).launch(
             grid=(fx.Int64(grid), 1, 1), block=(BLOCK_THREADS, 1, 1), stream=stream
         )
 

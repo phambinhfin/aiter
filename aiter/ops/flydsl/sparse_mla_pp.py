@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx942 FlyDSL sparse MLA forward (8-wave ping-pong) host wrapper. bf16, H=16, D=512.
+"""gfx942 FlyDSL sparse MLA forward (8-wave ping-pong) host wrapper. bf16 q, bf16 or
+E4M3FNUZ (per-tensor scale) KV, H=16, D=512.
 
 For prefill-sized calls: each workgroup walks its tokens' whole top-k list (no split-K),
 so a decode-sized call, with few tokens, leaves most CUs idle. ``sparse_mla_fwd`` routes
-here on gfx942 only where ``sparse_mla_pp_preferred`` says the kernel is the faster one.
+its bf16 KV here on gfx942 only where ``sparse_mla_pp_preferred`` says the kernel is the
+faster one.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ __all__ = [
     "sparse_mla_pp_supported",
 ]
 
+KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fnuz)
 # token * H * D is an int32 element offset; KV row ids are int32
 MAX_TOKENS = (1 << 31) // (NUM_HEADS * HEAD_DIM)
 MAX_KV_ROWS = 1 << 31
@@ -84,13 +87,13 @@ def sparse_mla_pp_preferred(n_tok: int, topk: int) -> bool:
 def sparse_mla_pp_supported(
     q: torch.Tensor, kv: torch.Tensor, n_indices: int, out: torch.Tensor | None = None
 ) -> bool:
-    """Whether the kernel takes this call: gfx942, bf16 contiguous q [T, 16, 512] and kv
-    [N, 512], T * topk == n_indices with topk % 32 == 0, int32 offsets in range. Host
-    metadata only: no sync. Devices are same_device's to check, and the uniform CSR is
-    the caller's to guarantee."""
+    """Whether the kernel takes this call: gfx942, bf16 contiguous q [T, 16, 512], bf16 or
+    E4M3FNUZ contiguous kv [N, 512], T * topk == n_indices with topk % 32 == 0, int32
+    offsets in range. Host metadata only: no sync. Devices are same_device's to check,
+    and the uniform CSR is the caller's to guarantee."""
     if get_gfx_runtime() != "gfx942":
         return False
-    if q.dtype != torch.bfloat16 or kv.dtype != torch.bfloat16:
+    if q.dtype != torch.bfloat16 or kv.dtype not in KV_DTYPES:
         return False
     if q.ndim != 3 or kv.ndim != 2 or q.shape[1:] != (NUM_HEADS, HEAD_DIM):
         return False
@@ -115,28 +118,40 @@ def sparse_mla_pp_fwd_flydsl(
     *,
     softmax_scale: float | None = None,
     attn_sink: torch.Tensor | None = None,
+    kv_scale: float | torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sparse MLA attention with a uniform top-k per token.
 
     Args:
         q: [T, 16, 512] bf16 queries (the latent; rope-free).
-        kv: [N, 512] bf16 KV pool, row = slot.
+        kv: [N, 512] bf16 or float8_e4m3fnuz KV pool, row = slot.
         kv_indices: [T * topk] int32 slot ids, token t's list at [t * topk, (t + 1) * topk);
             topk must be a multiple of 32. No -1 sentinels.
         out: optional [T, 16, 512] bf16 destination.
         softmax_scale: defaults to 1 / sqrt(512).
         attn_sink: optional [16] per-head sink logit (joins the denominator only).
+        kv_scale: an fp8 kv's per-tensor scale (kv = fp8 * kv_scale), finite and positive;
+            a tensor is read on the host (a sync). None or 1.0 for bf16 kv.
 
     Returns:
         out.
     """
     if not sparse_mla_pp_supported(q, kv, kv_indices.numel(), out):
         raise ValueError(
-            "sparse_mla_pp needs gfx942, bf16 contiguous q [T, 16, 512] and kv [N, 512], "
-            f"T * topk indices with topk % {TOPK_MULTIPLE} == 0 and int32 offsets in "
-            f"range; got q {tuple(q.shape)} {q.dtype}, kv {tuple(kv.shape)} {kv.dtype}, "
-            f"{kv_indices.numel()} indices"
+            "sparse_mla_pp needs gfx942, bf16 contiguous q [T, 16, 512], bf16 or "
+            "float8_e4m3fnuz contiguous kv [N, 512], T * topk indices with topk % "
+            f"{TOPK_MULTIPLE} == 0 and int32 offsets in range; got q {tuple(q.shape)} "
+            f"{q.dtype}, kv {tuple(kv.shape)} {kv.dtype}, {kv_indices.numel()} indices"
         )
+    kv_fp8 = kv.dtype == torch.float8_e4m3fnuz
+    if isinstance(kv_scale, torch.Tensor):
+        if kv_scale.numel() != 1:
+            raise ValueError("kv_scale must have one element")
+        kv_scale = float(kv_scale.item())
+    if kv_fp8 and (kv_scale is None or not scale_ok(float(kv_scale))):
+        raise ValueError(f"an fp8 kv needs a finite positive kv_scale, got {kv_scale}")
+    if not kv_fp8 and kv_scale not in (None, 1.0):
+        raise ValueError(f"kv_scale applies to an fp8 kv only, got {kv_scale}")
     if not same_device(q, kv, kv_indices, out, attn_sink):
         raise ValueError(
             "sparse_mla_pp needs q on a GPU and kv, kv_indices, out and attn_sink on its "
@@ -159,17 +174,20 @@ def sparse_mla_pp_fwd_flydsl(
     idx = kv_indices.reshape(-1).to(torch.int32).contiguous()
     device = _device_index(q.device)
     # a launcher per GPU: one loaded on a GPU does not launch on another
-    kernel = compile_sparse_mla_pp(has_sink, n_cu=_cu_count(device), device=device)
+    kernel = compile_sparse_mla_pp(
+        has_sink, n_cu=_cu_count(device), device=device, kv_fp8=kv_fp8
+    )
     _run_compiled(
         kernel,
         ptr_arg(q, fx.BFloat16),
-        ptr_arg(kv, fx.BFloat16),
+        ptr_arg(kv, fx.Uint8 if kv_fp8 else fx.BFloat16),
         ptr_arg(idx, fx.Int32),
         ptr_arg(out, fx.BFloat16),
         int(n_tok),
         int(topk),
         float(scale),
         ptr_arg(attn_sink, fx.Float32),
+        float(kv_scale) if kv_fp8 else 1.0,
         -(-n_tok // TOKENS_PER_WG),
         fx.Stream(torch.cuda.current_stream(q.device)),
     )

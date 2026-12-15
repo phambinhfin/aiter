@@ -982,3 +982,130 @@ def test_gfx942_pp_two_devices():
             torch.cuda.synchronize()
         assert out.device == torch.device(dev)
         _check_close(out.cpu(), reference(q, kv, idx, ptr, sm).cpu(), dev)
+
+
+FNUZ = torch.float8_e4m3fnuz
+
+
+def _pp_fp8_case(C, topk, kv_scale, codes="randn", pool=1 << 16):
+    """bf16 q and an e4m3fnuz pool, kv = code * kv_scale. randn: every 97th code is zero
+    or a subnormal; all: uniform over every non-NaN byte, q scaled down to match."""
+    q, kv, idx, ptr = _pp_case(C, topk, pool=pool)
+    if codes == "all":
+        raw = torch.randint(0, 256, kv.shape, dtype=torch.uint8, device="cuda")
+        raw[raw == 0x80] = 0
+        return (q.float() * 0.08).to(torch.bfloat16), raw.view(FNUZ), idx, ptr
+    fmax = torch.finfo(FNUZ).max
+    kv8 = (kv.float() / kv_scale).clamp(-fmax, fmax).to(FNUZ)
+    raw = kv8.view(torch.uint8).view(-1)
+    special = torch.tensor([0x00, 0x01, 0x07, 0x81, 0x87], device="cuda").to(raw)
+    n = raw[::97].numel()
+    raw[::97] = special.repeat(n // len(special) + 1)[:n]
+    return q, kv8, idx, ptr
+
+
+@pytest.mark.parametrize(
+    "C,topk,sink,kv_scale,codes",
+    [
+        (1031, 2048, True, 1.0, "randn"),  # a partly filled last workgroup, sink
+        (1300, 2048, False, 0.37, "randn"),  # a split tail round on 304 CUs
+        (1300, 128, True, 0.37, "randn"),  # the tail split at its minimum top-k
+        (1027, 32, False, 1.0, "randn"),  # only the loop's peeled last trip
+        (520, 64, True, 0.37, "randn"),
+        (1031, 2048, True, 0.37, "all"),
+    ],
+    ids=[
+        "partial_wg",
+        "tail_split",
+        "topk128_tail_split",
+        "topk32",
+        "topk64",
+        "all_codes",
+    ],
+)
+def test_gfx942_pp_fp8_kv(C, topk, sink, kv_scale, codes):
+    _skip_unless_gfx942()
+    from aiter.ops.flydsl.sparse_mla_pp import sparse_mla_pp_fwd_flydsl
+
+    sm = KV_LORA**-0.5
+    q, kv8, idx, ptr = _pp_fp8_case(C, topk, kv_scale, codes)
+    attn_sink = torch.randn(16, dtype=torch.float32, device="cuda") if sink else None
+    out = sparse_mla_pp_fwd_flydsl(
+        q, kv8, idx, softmax_scale=sm, attn_sink=attn_sink, kv_scale=kv_scale
+    )
+    assert not out.isnan().any()
+    truth = kv8.float() * kv_scale
+    ref = reference(q, truth, idx, ptr, sm, attn_sink)
+    _check_close(out, ref, f"fp8 C={C} topk={topk} kv_scale={kv_scale}")
+    scale_t = torch.tensor([kv_scale], dtype=torch.float32, device="cuda")
+    again = sparse_mla_pp_fwd_flydsl(
+        q, kv8, idx, softmax_scale=sm, attn_sink=attn_sink, kv_scale=scale_t
+    )
+    assert torch.equal(out, again), "a tensor kv_scale must match the float"
+
+
+def test_gfx942_pp_fp8_kv_beyond_4gib():
+    """fp8 [N, 512] rows past 2^23 start 4 GiB in; half the indices land there."""
+    _skip_unless_gfx942()
+    from aiter.ops.flydsl.sparse_mla_pp import sparse_mla_pp_fwd_flydsl
+
+    torch.manual_seed(0)
+    C, topk, sm, ks = 320, 2048, KV_LORA**-0.5, 0.37
+    n, tail = (1 << 23) + 8192, 16384
+    kv8 = torch.zeros(n, KV_LORA, dtype=FNUZ, device="cuda")
+    kv8[n - tail :] = (torch.randn(tail, KV_LORA, device="cuda") / ks).to(FNUZ)
+    idx = torch.randint(n - tail, n, (C * topk,), dtype=torch.int32, device="cuda")
+    ptr = torch.arange(C + 1, dtype=torch.int32, device="cuda") * topk
+    q = torch.randn(C, 16, KV_LORA, dtype=torch.bfloat16, device="cuda")
+    out = sparse_mla_pp_fwd_flydsl(q, kv8, idx, softmax_scale=sm, kv_scale=ks)
+    truth = kv8[n - tail :].float() * ks
+    ref = reference(q, truth, idx - (n - tail), ptr, sm)
+    _check_close(out, ref, "fp8 kv beyond 4 GiB")
+
+
+@pytest.mark.parametrize(
+    "kv_dtype,expected",
+    [
+        (torch.bfloat16, True),
+        (FNUZ, True),
+        (torch.float8_e4m3fn, False),
+        (torch.uint8, False),
+        (torch.float16, False),
+    ],
+)
+def test_gfx942_pp_supported_kv_dtype(kv_dtype, expected):
+    """CPU-only, on meta tensors: the KV dtypes the kernel takes."""
+    _skip_unless_gfx942()
+    from aiter.ops.flydsl.sparse_mla_pp import sparse_mla_pp_supported
+
+    q = torch.empty(1024, 16, KV_LORA, dtype=torch.bfloat16, device="meta")
+    kv = torch.empty(4096, KV_LORA, dtype=kv_dtype, device="meta")
+    assert sparse_mla_pp_supported(q, kv, 1024 * 2048) is expected
+
+
+@pytest.mark.parametrize(
+    "kv_dtype,kv_scale",
+    [
+        (FNUZ, None),
+        (FNUZ, 0.0),
+        (FNUZ, -1.0),
+        (FNUZ, float("inf")),
+        (FNUZ, float("nan")),
+        (FNUZ, "two_elements"),
+        (torch.bfloat16, 0.5),
+    ],
+    ids=["none", "zero", "negative", "inf", "nan", "two_elements", "bf16_scaled"],
+)
+def test_gfx942_pp_kv_scale_rejected(kv_dtype, kv_scale):
+    """An fp8 kv needs one finite positive kv_scale; a bf16 kv takes none."""
+    _skip_unless_gfx942()
+    from aiter.ops.flydsl.sparse_mla_pp import sparse_mla_pp_fwd_flydsl
+
+    C, topk = 8, 64
+    q = torch.randn(C, 16, KV_LORA, dtype=torch.bfloat16, device="cuda")
+    kv = torch.randn(1024, KV_LORA, device="cuda").to(kv_dtype)
+    idx = torch.randint(0, 1024, (C * topk,), device="cuda", dtype=torch.int32)
+    if kv_scale == "two_elements":
+        kv_scale = torch.ones(2, device="cuda")
+    with pytest.raises(ValueError):
+        sparse_mla_pp_fwd_flydsl(q, kv, idx, kv_scale=kv_scale)
